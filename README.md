@@ -100,6 +100,22 @@ build/proxy/libMoltenVK.dylib  (Universal x86_64+arm64 C++ Layer — Track A)
 - **Xcode** (with Command Line Tools) and **Vulkan SDK 1.4.x** installed in `/usr/local`.
 - **Sikarugir** wrapper (`~/Applications/Sikarugir/Steam.app`) with *Detroit: Become Human* installed via Steam (or override via `DETROIT_WRAPPER=/path/to/Steam.app`).
 
+### Option 0 — 1-Minute Prebuilt Setup (Recommended — No Xcode / LLVM / Mesa Build Required!)
+Download `detroit-macos-universal-v1.0.0.tar.gz` from **[GitHub Releases](https://github.com/RisenSamurai/Detroit-Become-Human-Performance-boost-MetalFX/releases/tag/v1.0.0)**, extract it into this repository root, and clear macOS Gatekeeper quarantine on the prebuilt Universal (`x86_64 + arm64`) `.dylib` files:
+```bash
+git clone https://github.com/RisenSamurai/Detroit-Become-Human-Performance-boost-MetalFX.git
+cd Detroit-Become-Human-Performance-boost-MetalFX
+tar -xzf ~/Downloads/detroit-macos-universal-v1.0.0.tar.gz
+xattr -dr com.apple.quarantine build/proxy/libMoltenVK.dylib backends/kosmickrisp-universal/libvulkan_kosmickrisp.dylib
+```
+- This gives you **both** the Universal C++ Vulkan Optimization Layer + Apple MetalFX proxy (`build/proxy/libMoltenVK.dylib`) and the patched Universal **Mesa KosmicKrisp (Metal 4)** driver (`backends/kosmickrisp-universal/libvulkan_kosmickrisp.dylib`, zero Homebrew/LLVM runtime deps).
+- To use the **MoltenVK-Detroit + MetalFX** path, also download `Detroit-MoltenVK-unofficial-0.03.zip` from [DiAvisoo/MoltenVK-Detroit Releases](https://github.com/DiAvisoo/MoltenVK-Detroit/releases/tag/Release003) and extract it into `backends/moltenvk-detroit/`.
+- Then jump straight to **Step 3** (DoF blur fix) and **Step 4** (Launch)!
+
+---
+
+### Building from Source (Optional)
+
 ### 1. Build the Universal C++ Vulkan Optimization Layer (Track A)
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

@@ -196,6 +196,18 @@ case "$BACKEND" in
         export DETROIT_INJECT_PORTABILITY_ENUM=1
         export VK_DRIVER_FILES="$PROJECT_DIR/backends/kosmickrisp-universal/kosmickrisp_universal_icd.json"
         export VK_ICD_FILENAMES="$PROJECT_DIR/backends/kosmickrisp-universal/kosmickrisp_universal_icd.json"
+        if [[ -f "$BACKEND_DIR/libvulkan_kosmickrisp.dylib" ]]; then
+            cat > "$BACKEND_DIR/kosmickrisp_universal_icd.json" <<EOF
+{
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": "$BACKEND_DIR/libvulkan_kosmickrisp.dylib",
+        "api_version": "1.4.335",
+        "is_portability_driver": true
+    }
+}
+EOF
+        fi
         export VK_LAYER_PATH="/usr/local/share/vulkan/explicit_layer.d"
         export MESA_SHADER_CACHE_DIR="$PROJECT_DIR/cache/mesa-kosmickrisp-cache"
         export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-4G}"
