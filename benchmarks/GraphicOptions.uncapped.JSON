@@ -1,0 +1,33 @@
+{
+    "GRAPHIC_OPTIONS": {
+        "VIDEO_OPTIONS": {
+            "FULLSCREEN_RESOLUTION_WIDTH": 1280,
+            "FULLSCREEN_RESOLUTION_HEIGHT": 800,
+            "RESOLUTION_SCALING": 0.7,
+            "FRAME_RATE_LIMIT": 4,
+            "VSYNC": false,
+            "BRIGHTNESS": -0.5,
+            "HDR": true,
+            "CASSHARPEN": true
+        },
+        "ADVANCED_OPTIONS": {
+            "TEXTURE_QUALITY": 0,
+            "TEXTURE_FILTERING": 0,
+            "SHADOW_QUALITY": 0,
+            "MODEL_QUALITY": 0,
+            "MOTION_BLUR": 0,
+            "VOLUMETRIC_LIGHTING": 0,
+            "SCREEN_SPACE_REFLECTION": 0,
+            "SUB_SURFACE_SCATTERING": 1,
+            "DEPTH_OF_FIELD": 0,
+            "AMBIENT_OCCLUSION": 0,
+            "BLOOM": 0
+        },
+        "GPU_INFO": {
+            "Name": "Apple M3",
+            "Driver": "1.4.2",
+            "Benchmark Score": 230.33349609375,
+            "Benchmark Timing": 7.814755439758301
+        }
+    }
+}

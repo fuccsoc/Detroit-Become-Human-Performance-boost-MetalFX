@@ -1,0 +1,21 @@
+# macOS & build outputs
+.DS_Store
+build/
+dist/
+.venv_mesa/
+
+# Large third-party sources, compiled driver binaries & shader caches
+backends/mesa/
+backends/kosmickrisp-stage1/
+backends/kosmickrisp-universal/
+backends/moltenvk-detroit/
+cache/
+logs/
+traces/
+*.mtlarc
+*.metallib
+*.gfxr
+
+# Raw benchmark dumps (keep JSON config templates)
+benchmarks/20*/
+benchmarks/replay_*/

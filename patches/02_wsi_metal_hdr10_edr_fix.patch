@@ -1,0 +1,62 @@
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index b1e3f2e..7573d5a 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -240,6 +240,20 @@ get_sorted_vk_formats(bool force_bgra8_unorm_first, VkFormat *sorted_formats)
+    }
+ }
+ 
++static bool
++wsi_metal_format_supports_colorspace(VkFormat format, VkColorSpaceKHR cs)
++{
++   bool is_hdr_cs =
++      cs == VK_COLOR_SPACE_HDR10_ST2084_EXT ||
++      cs == VK_COLOR_SPACE_HDR10_HLG_EXT ||
++      cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ||
++      cs == VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT;
++   if (!is_hdr_cs)
++      return true;
++   return format != VK_FORMAT_B8G8R8A8_SRGB &&
++          format != VK_FORMAT_B8G8R8A8_UNORM;
++}
++
+ static VkResult
+ wsi_metal_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+                                  struct wsi_device *wsi_device,
+@@ -258,6 +272,9 @@ wsi_metal_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
+       for (unsigned j = 0; j < color_space_count; j++) {
++         if (!wsi_metal_format_supports_colorspace(sorted_formats[i],
++                                                   available_surface_color_spaces[j]))
++            continue;
+          vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
+             f->format = sorted_formats[i];
+             f->colorSpace = available_surface_color_spaces[j];
+@@ -287,6 +304,9 @@ wsi_metal_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
+       for (unsigned j = 0; j < color_space_count; j++) {
++         if (!wsi_metal_format_supports_colorspace(sorted_formats[i],
++                                                   available_surface_color_spaces[j]))
++            continue;
+          vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
+             assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+             f->surfaceFormat.format = sorted_formats[i];
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 6308d70..f237124 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -174,7 +174,11 @@
+       metal_layer.pixelFormat = metal_format;
+ 
+       metal_layer.colorspace = cg_color_space;
+-      metal_layer.wantsExtendedDynamicRangeContent = wants_edr && vk_format_is_float(format);
++      bool format_supports_edr =
++         vk_format_is_float(format) ||
++         format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
++         format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
++      metal_layer.wantsExtendedDynamicRangeContent = wants_edr && format_supports_edr;
+       /* Needs release: https://github.com/KhronosGroup/MoltenVK/issues/940 */
+       CGColorSpaceRelease(cg_color_space);
+    }

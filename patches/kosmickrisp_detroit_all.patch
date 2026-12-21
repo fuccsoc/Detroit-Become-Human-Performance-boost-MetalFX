@@ -1,0 +1,670 @@
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index f0f6a61..d680abe 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -7,12 +7,232 @@
+ #include "mtl_compiler.h"
+ #include "mtl_format.h"
+ 
++#include <Metal/MTL4Archive.h>
+ #include <Metal/MTL4ComputePipeline.h>
+ #include <Metal/MTL4LibraryDescriptor.h>
+ #include <Metal/MTL4LibraryFunctionDescriptor.h>
++#include <Metal/MTL4PipelineDataSetSerializer.h>
+ #include <Metal/MTL4RenderPipeline.h>
+ #include <Metal/MTLDevice.h>
+ 
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++/* -------------------------------------------------------------------------
++ * Bounded LRU MTLLibrary deduplication cache + Metal 4 Multi-Shard Archive
++ * ------------------------------------------------------------------------- */
++
++static inline uint64_t
++kk_now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++
++typedef struct {
++   uint64_t h1;
++   uint64_t h2;
++   size_t len;
++   uint32_t opts_key;
++   id<MTLLibrary> lib;
++   uint64_t last_used;
++} kk_lib_cache_entry;
++
++static pthread_mutex_t g_lib_cache_lock = PTHREAD_MUTEX_INITIALIZER;
++static kk_lib_cache_entry *g_lib_cache = NULL;
++static size_t g_lib_cache_cap = 0;
++static uint64_t g_lib_cache_clock = 0;
++static _Atomic uint64_t g_lib_hits = 0;
++static _Atomic uint64_t g_lib_misses = 0;
++static _Atomic uint64_t g_lib_compile_ns = 0;
++static _Atomic uint64_t g_pso_compile_ns = 0;
++
++static pthread_mutex_t g_archive_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t g_flush_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_rwlock_t g_compiler_rwlock = PTHREAD_RWLOCK_INITIALIZER;
++static id<MTL4PipelineDataSetSerializer> g_serializer = nil;
++static MTL4CompilerTaskOptions *g_task_options = nil;
++static NSString *g_session_archive_path = nil;
++static uint64_t g_flush_every = 2500;
++static _Atomic uint64_t g_pso_created = 0;
++static uint64_t g_t0_ns = 0;
++static int g_archive_inited = 0;
++static int g_atexit_registered = 0;
++
++static void
++kk_hash_msl(const char *src, size_t len, uint32_t opts_key, uint64_t *out_h1, uint64_t *out_h2)
++{
++   uint64_t h1 = 14695981039346656037ULL ^ opts_key;
++   uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)opts_key << 32);
++   for (size_t i = 0; i < len; ++i) {
++      uint8_t b = (uint8_t)src[i];
++      h1 ^= b;
++      h1 *= 1099511628211ULL;
++      h2 = (h2 * 1315423911ULL) ^ (b + (h2 >> 17));
++   }
++   *out_h1 = h1;
++   *out_h2 = h2;
++}
++
++static void
++kk_lib_cache_init_locked(void)
++{
++   if (g_lib_cache != NULL || g_lib_cache_cap > 0)
++      return;
++   const char *env = getenv("MESA_KK_LIB_CACHE_MAX");
++   long cap = (env && env[0]) ? strtol(env, NULL, 10) : 2048;
++   if (cap < 0) cap = 0;
++   if (cap > 16384) cap = 16384;
++   g_lib_cache_cap = (size_t)cap;
++   if (g_lib_cache_cap > 0) {
++      g_lib_cache = (kk_lib_cache_entry *)calloc(g_lib_cache_cap, sizeof(kk_lib_cache_entry));
++   }
++}
++
++static id<MTLLibrary>
++kk_lib_cache_lookup(uint64_t h1, uint64_t h2, size_t len, uint32_t opts_key)
++{
++   pthread_mutex_lock(&g_lib_cache_lock);
++   kk_lib_cache_init_locked();
++   id<MTLLibrary> found = nil;
++   if (g_lib_cache && g_lib_cache_cap > 0) {
++      for (size_t i = 0; i < g_lib_cache_cap; ++i) {
++         if (g_lib_cache[i].lib != nil &&
++             g_lib_cache[i].h1 == h1 &&
++             g_lib_cache[i].h2 == h2 &&
++             g_lib_cache[i].len == len &&
++             g_lib_cache[i].opts_key == opts_key) {
++            g_lib_cache[i].last_used = ++g_lib_cache_clock;
++            found = [g_lib_cache[i].lib retain];
++            break;
++         }
++      }
++   }
++   pthread_mutex_unlock(&g_lib_cache_lock);
++   return found;
++}
++
++static void
++kk_lib_cache_insert(uint64_t h1, uint64_t h2, size_t len, uint32_t opts_key, id<MTLLibrary> lib)
++{
++   if (lib == nil)
++      return;
++   pthread_mutex_lock(&g_lib_cache_lock);
++   kk_lib_cache_init_locked();
++   if (g_lib_cache && g_lib_cache_cap > 0) {
++      size_t victim = 0;
++      uint64_t oldest = UINT64_MAX;
++      for (size_t i = 0; i < g_lib_cache_cap; ++i) {
++         if (g_lib_cache[i].lib == nil) {
++            victim = i;
++            break;
++         }
++         if (g_lib_cache[i].h1 == h1 && g_lib_cache[i].h2 == h2 &&
++             g_lib_cache[i].len == len && g_lib_cache[i].opts_key == opts_key) {
++            g_lib_cache[i].last_used = ++g_lib_cache_clock;
++            pthread_mutex_unlock(&g_lib_cache_lock);
++            return;
++         }
++         if (g_lib_cache[i].last_used < oldest) {
++            oldest = g_lib_cache[i].last_used;
++            victim = i;
++         }
++      }
++      if (g_lib_cache[victim].lib != nil) {
++         [g_lib_cache[victim].lib release];
++      }
++      g_lib_cache[victim].h1 = h1;
++      g_lib_cache[victim].h2 = h2;
++      g_lib_cache[victim].len = len;
++      g_lib_cache[victim].opts_key = opts_key;
++      g_lib_cache[victim].lib = [lib retain];
++      g_lib_cache[victim].last_used = ++g_lib_cache_clock;
++   }
++   pthread_mutex_unlock(&g_lib_cache_lock);
++}
++
++static void
++kk_archive_flush_sync(void)
++{
++   if (pthread_mutex_trylock(&g_flush_lock) != 0)
++      return;
++   /* Exclusive lock: drain all in-flight MTL4Compiler PSO calls because
++    * MTL4PipelineDataSetSerializer's internal _MTLBinaryArchive crashes in
++    * newArchiverIdWithBinaryKey: if serializeAsArchiveAndFlushToURL: runs
++    * concurrently with pipeline creation. */
++   pthread_rwlock_wrlock(&g_compiler_rwlock);
++   @autoreleasepool {
++      pthread_mutex_lock(&g_archive_lock);
++      id<MTL4PipelineDataSetSerializer> ser = g_serializer ? [g_serializer retain] : nil;
++      NSString *path = g_session_archive_path ? [g_session_archive_path retain] : nil;
++      pthread_mutex_unlock(&g_archive_lock);
++
++      if (ser != nil && path != nil) {
++         uint64_t tf0 = kk_now_ns();
++         NSString *tmpPath = [path stringByAppendingString:@".tmp"];
++         NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
++         NSError *err = nil;
++         if ([ser serializeAsArchiveAndFlushToURL:tmpUrl error:&err]) {
++            rename([tmpPath UTF8String], [path UTF8String]);
++            double elapsed_s = g_t0_ns ? (double)(kk_now_ns() - g_t0_ns) / 1e9 : 0.0;
++            double flush_ms = (double)(kk_now_ns() - tf0) / 1e6;
++            uint64_t hits = atomic_load(&g_lib_hits);
++            uint64_t misses = atomic_load(&g_lib_misses);
++            uint64_t psos = atomic_load(&g_pso_created);
++            double lib_ms = (double)atomic_load(&g_lib_compile_ns) / 1e6;
++            double pso_ms = (double)atomic_load(&g_pso_compile_ns) / 1e6;
++            fprintf(stderr,
++                    "[kk-mtl4-cache t=%.2fs] Flushed in %.1fms -> %s | lib_hits=%llu lib_misses=%llu (%.1f%% hit, %.1fms) | pso=%llu (%.1fms, %.2fms/pso)\n",
++                    elapsed_s, flush_ms,
++                    [path UTF8String],
++                    (unsigned long long)hits, (unsigned long long)misses,
++                    (hits + misses) ? (100.0 * (double)hits / (double)(hits + misses)) : 0.0,
++                    lib_ms,
++                    (unsigned long long)psos,
++                    pso_ms,
++                    psos ? (pso_ms / (double)psos) : 0.0);
++         } else if (err) {
++            fprintf(stderr, "[kk-mtl4-cache] Archive flush failed: %s\n",
++                    [[err localizedDescription] UTF8String]);
++         }
++      }
++      [ser release];
++      [path release];
++   }
++   pthread_rwlock_unlock(&g_compiler_rwlock);
++   pthread_mutex_unlock(&g_flush_lock);
++}
++
++static void *
++kk_archive_flush_thread(void *arg)
++{
++   (void)arg;
++   kk_archive_flush_sync();
++   return NULL;
++}
++
++static void
++kk_archive_flush(void)
++{
++   pthread_t tid;
++   if (pthread_create(&tid, NULL, kk_archive_flush_thread, NULL) == 0) {
++      pthread_detach(tid);
++   }
++}
++
++static void
++kk_archive_atexit(void)
++{
++   kk_archive_flush_sync();
++}
++
+ /* Compiler */
+ mtl_compiler *
+ mtl_new_compiler(mtl_device *device)
+@@ -20,9 +240,100 @@
+    @autoreleasepool {
+       id<MTLDevice> dev = (id<MTLDevice>)device;
+ 
++      const char *max_cc_env = getenv("MESA_KK_MAXIMIZE_CONCURRENT_COMPILATION");
++      if (!max_cc_env || max_cc_env[0] != '0') {
++         if ([dev respondsToSelector:@selector(setShouldMaximizeConcurrentCompilation:)]) {
++            NSUInteger before_cnt = [dev respondsToSelector:@selector(maximumConcurrentCompilationTaskCount)]
++                                       ? dev.maximumConcurrentCompilationTaskCount
++                                       : 0;
++            dev.shouldMaximizeConcurrentCompilation = YES;
++            NSUInteger after_cnt = [dev respondsToSelector:@selector(maximumConcurrentCompilationTaskCount)]
++                                      ? dev.maximumConcurrentCompilationTaskCount
++                                      : 0;
++            fprintf(stderr,
++                    "[kk-mtl4-cache] Enabled shouldMaximizeConcurrentCompilation=YES (tasks: %lu -> %lu)\n",
++                    (unsigned long)before_cnt, (unsigned long)after_cnt);
++         }
++      }
++
+       MTL4CompilerDescriptor *desc = [[MTL4CompilerDescriptor new] autorelease];
+ 
+-      NSError *error;
++      const char *dir_env = getenv("MESA_KK_MTL4_ARCHIVE_DIR");
++      const char *path_env = getenv("MESA_KK_MTL4_ARCHIVE_PATH");
++      if ((dir_env && dir_env[0]) || (path_env && path_env[0])) {
++         pthread_mutex_lock(&g_archive_lock);
++         if (!g_archive_inited) {
++            g_archive_inited = 1;
++            g_t0_ns = kk_now_ns();
++            const char *flush_env = getenv("MESA_KK_MTL4_FLUSH_EVERY");
++            if (flush_env && flush_env[0]) {
++               long fe = strtol(flush_env, NULL, 10);
++               if (fe >= 50 && fe <= 50000) g_flush_every = (uint64_t)fe;
++            }
++
++            MTL4PipelineDataSetSerializerDescriptor *serDesc =
++               [[MTL4PipelineDataSetSerializerDescriptor new] autorelease];
++            serDesc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
++            g_serializer = [dev newPipelineDataSetSerializerWithDescriptor:serDesc];
++
++            NSMutableArray<id<MTL4Archive>> *archives = [NSMutableArray array];
++            NSFileManager *fm = [NSFileManager defaultManager];
++
++            if (dir_env && dir_env[0]) {
++               NSString *dirStr = [NSString stringWithUTF8String:dir_env];
++               [fm createDirectoryAtPath:dirStr withIntermediateDirectories:YES attributes:nil error:nil];
++               NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:dirStr error:nil];
++               for (NSString *fname in files) {
++                  if (![fname hasSuffix:@".mtlarc"]) continue;
++                  NSString *full = [dirStr stringByAppendingPathComponent:fname];
++                  NSError *archErr = nil;
++                  id<MTL4Archive> loaded = [dev newArchiveWithURL:[NSURL fileURLWithPath:full] error:&archErr];
++                  if (loaded != nil) {
++                     [archives addObject:loaded];
++                     [loaded release];
++                  } else if (archErr) {
++                     fprintf(stderr, "[kk-mtl4-cache] Skip bad archive %s: %s\n",
++                             [full UTF8String], [[archErr localizedDescription] UTF8String]);
++                  }
++               }
++               g_session_archive_path =
++                  [[NSString stringWithFormat:@"%@/session_%d_%lu.mtlarc",
++                                              dirStr, (int)getpid(), (unsigned long)time(NULL)] retain];
++            } else {
++               g_session_archive_path = [[NSString stringWithUTF8String:path_env] retain];
++               if ([fm fileExistsAtPath:g_session_archive_path]) {
++                  NSError *archErr = nil;
++                  id<MTL4Archive> loaded =
++                     [dev newArchiveWithURL:[NSURL fileURLWithPath:g_session_archive_path] error:&archErr];
++                  if (loaded != nil) {
++                     [archives addObject:loaded];
++                     [loaded release];
++                  }
++               }
++            }
++
++            if ([archives count] > 0) {
++               g_task_options = [MTL4CompilerTaskOptions new];
++               g_task_options.lookupArchives = archives;
++            }
++            fprintf(stderr,
++                    "[kk-mtl4-cache] Init: loaded_shards=%lu session_out=%s flush_every=%llu\n",
++                    (unsigned long)[archives count],
++                    g_session_archive_path ? [g_session_archive_path UTF8String] : "(none)",
++                    (unsigned long long)g_flush_every);
++
++            if (!g_atexit_registered) {
++               g_atexit_registered = 1;
++               atexit(kk_archive_atexit);
++            }
++         }
++         if (g_serializer != nil) {
++            desc.pipelineDataSetSerializer = g_serializer;
++         }
++         pthread_mutex_unlock(&g_archive_lock);
++      }
++
++      NSError *error = nil;
+       id<MTL4Compiler> compiler = [dev newCompilerWithDescriptor:desc error:&error];
+ 
+       if (compiler == nil) {
+@@ -41,6 +352,18 @@
+                 enum mtl_math_floating_point_functions math_fp_fns)
+ {
+    @autoreleasepool {
++      size_t src_len = strlen(src);
++      uint32_t opts_key = ((uint32_t)msl_version) ^ (((uint32_t)math_mode) << 20) ^ (((uint32_t)math_fp_fns) << 26);
++      uint64_t h1 = 0, h2 = 0;
++      kk_hash_msl(src, src_len, opts_key, &h1, &h2);
++
++      id<MTLLibrary> cached = kk_lib_cache_lookup(h1, h2, src_len, opts_key);
++      if (cached != nil) {
++         atomic_fetch_add(&g_lib_hits, 1);
++         return cached;
++      }
++      atomic_fetch_add(&g_lib_misses, 1);
++
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+       NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
+ 
+@@ -53,11 +376,17 @@
+       desc.source = ns_src;
+       desc.options = opts;
+ 
+-      NSError *error;
++      uint64_t t0 = kk_now_ns();
++      NSError *error = nil;
++      pthread_rwlock_rdlock(&g_compiler_rwlock);
+       id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
++      pthread_rwlock_unlock(&g_compiler_rwlock);
++      atomic_fetch_add(&g_lib_compile_ns, kk_now_ns() - t0);
+ 
+       if (lib == nil) {
+          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);
++      } else {
++         kk_lib_cache_insert(h1, h2, src_len, opts_key, lib);
+       }
+ 
+       return lib;
+@@ -78,6 +407,25 @@
+    }
+ }
+ 
++static void
++kk_log_pso_stats_if_needed(uint64_t n)
++{
++   if (n > 0 && (n % 500) == 0) {
++      double elapsed_s = g_t0_ns ? (double)(kk_now_ns() - g_t0_ns) / 1e9 : 0.0;
++      uint64_t hits = atomic_load(&g_lib_hits);
++      uint64_t misses = atomic_load(&g_lib_misses);
++      double lib_ms = (double)atomic_load(&g_lib_compile_ns) / 1e6;
++      double pso_ms = (double)atomic_load(&g_pso_compile_ns) / 1e6;
++      fprintf(stderr,
++              "[kk-mtl4-stats t=%.2fs pso=%llu] lib_hits=%llu lib_misses=%llu (%.1f%% hit, %.1fms, %.2fms/miss) | pso_total=%.1fms (%.2fms/pso)\n",
++              elapsed_s, (unsigned long long)n,
++              (unsigned long long)hits, (unsigned long long)misses,
++              (hits + misses) ? (100.0 * (double)hits / (double)(hits + misses)) : 0.0,
++              lib_ms, misses ? (lib_ms / (double)misses) : 0.0,
++              pso_ms, n ? (pso_ms / (double)n) : 0.0);
++   }
++}
++
+ /* Compute pipeline */
+ mtl_compute_pipeline_state *
+ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+@@ -91,12 +439,21 @@
+       desc.computeFunctionDescriptor = (MTL4FunctionDescriptor *)function;
+       desc.maxTotalThreadsPerThreadgroup = max_total_threads_per_threadgroup;
+ 
+-      NSError *error;
+-      id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil
++      uint64_t t0 = kk_now_ns();
++      NSError *error = nil;
++      pthread_rwlock_rdlock(&g_compiler_rwlock);
++      id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc
++                                                                     compilerTaskOptions:g_task_options
+                                                                                    error:&error];
++      pthread_rwlock_unlock(&g_compiler_rwlock);
++      atomic_fetch_add(&g_pso_compile_ns, kk_now_ns() - t0);
+ 
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLComputePipelineState: %s\n", [error.localizedDescription UTF8String]);
++      } else {
++         uint64_t n = atomic_fetch_add(&g_pso_created, 1) + 1;
++         kk_log_pso_stats_if_needed(n);
++         if (g_flush_every > 0 && (n % g_flush_every) == 0) kk_archive_flush();
+       }
+ 
+       return pipeline;
+@@ -191,12 +548,21 @@
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+ 
++      uint64_t t0 = kk_now_ns();
+       NSError *error = nil;
+-      id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
++      pthread_rwlock_rdlock(&g_compiler_rwlock);
++      id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc
++                                                                   compilerTaskOptions:g_task_options
+                                                                                  error:&error];
++      pthread_rwlock_unlock(&g_compiler_rwlock);
++      atomic_fetch_add(&g_pso_compile_ns, kk_now_ns() - t0);
+ 
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
++      } else {
++         uint64_t n = atomic_fetch_add(&g_pso_created, 1) + 1;
++         kk_log_pso_stats_if_needed(n);
++         if (g_flush_every > 0 && (n % g_flush_every) == 0) kk_archive_flush();
+       }
+ 
+       return pipeline;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index a6e4a1c..f80fa85 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -987,6 +987,19 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+    STATIC_ASSERT(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
+    memcpy(pdev->vk.properties.pipelineCacheUUID, blake3, VK_UUID_SIZE);
+    memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
++
++#ifdef ENABLE_SHADER_CACHE
++   char timestamp[BLAKE3_HEX_LEN];
++   _mesa_blake3_format(timestamp, blake3);
++
++   const uint64_t driver_flags =
++      pdev->settings.disabled_workarounds ^
++      ((uint64_t)instance->drirc.misc.position_always_invariant << 63);
++   pdev->vk.disk_cache = disk_cache_create("KosmicKrisp", timestamp, driver_flags);
++   if (pdev->vk.disk_cache != NULL) {
++      fprintf(stderr, "[kk-disk-cache] Enabled Mesa shader disk_cache (uuid=%.16s)\n", timestamp);
++   }
++#endif
+ }
+ 
+ static void
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 5d47d73..56840a6 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -33,6 +33,65 @@
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+ 
++#include <stdatomic.h>
++#include <time.h>
++
++static _Atomic uint64_t g_kk_compile_calls = 0;
++static _Atomic uint64_t g_kk_deser_calls = 0;
++static _Atomic uint64_t g_kk_nir_msl_ns = 0;
++static _Atomic uint64_t g_kk_mtl_gfx_ns = 0;
++static _Atomic uint64_t g_kk_active = 0;
++static _Atomic uint64_t g_kk_peak_active = 0;
++static _Atomic uint64_t g_kk_t0_ns = 0;
++
++static inline uint64_t
++kk_shader_now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++
++static inline void
++kk_shader_enter(void)
++{
++   uint64_t expected = 0;
++   uint64_t now = kk_shader_now_ns();
++   atomic_compare_exchange_strong(&g_kk_t0_ns, &expected, now);
++   uint64_t cur = atomic_fetch_add(&g_kk_active, 1) + 1;
++   uint64_t prev = atomic_load(&g_kk_peak_active);
++   while (cur > prev && !atomic_compare_exchange_weak(&g_kk_peak_active, &prev, cur)) {}
++}
++
++static inline void
++kk_shader_leave(void)
++{
++   atomic_fetch_sub(&g_kk_active, 1);
++}
++
++static void
++kk_shader_maybe_log_stats(void)
++{
++   uint64_t c = atomic_load(&g_kk_compile_calls);
++   uint64_t d = atomic_load(&g_kk_deser_calls);
++   uint64_t tot = c + d;
++   uint64_t step = (tot <= 1500) ? 100 : 500;
++   if (tot > 0 && (tot % step) == 0) {
++      uint64_t t0 = atomic_load(&g_kk_t0_ns);
++      double elapsed_s = t0 ? (double)(kk_shader_now_ns() - t0) / 1e9 : 0.0;
++      double nir_ms = (double)atomic_load(&g_kk_nir_msl_ns) / 1e6;
++      double mtl_ms = (double)atomic_load(&g_kk_mtl_gfx_ns) / 1e6;
++      fprintf(stderr,
++              "[kk-shader-stats t=%.2fs active=%llu peak=%llu] compile=%llu deser_hits=%llu | nir_msl=%.1fms (%.2fms/c) | mtl_gfx=%.1fms (%.2fms/tot)\n",
++              elapsed_s,
++              (unsigned long long)atomic_load(&g_kk_active),
++              (unsigned long long)atomic_load(&g_kk_peak_active),
++              (unsigned long long)c, (unsigned long long)d,
++              nir_ms, c ? (nir_ms / (double)c) : 0.0,
++              mtl_ms, tot ? (mtl_ms / (double)tot) : 0.0);
++   }
++}
++
+ static const nir_shader_compiler_options *
+ kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
+                    UNUSED const struct vk_pipeline_robustness_state *rs)
+@@ -1709,6 +1768,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+                    struct vk_shader **shaders_out)
+ {
+    VkResult result = VK_SUCCESS;
++   kk_shader_enter();
++   uint64_t t_start = kk_shader_now_ns();
+    struct kk_device *dev = container_of(device, struct kk_device, vk);
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+@@ -1789,6 +1850,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+          /* Memset the output array */
+          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+ 
++         kk_shader_leave();
+          return result;
+       }
+    }
+@@ -1798,6 +1860,9 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+     * 2. Graphics with all stages (since we don't support GPL nor shader
+     * objects for now). This will be addressed later.
+     */
++   uint64_t t_mid = kk_shader_now_ns();
++   atomic_fetch_add(&g_kk_nir_msl_ns, t_mid - t_start);
++   atomic_fetch_add(&g_kk_compile_calls, 1);
+    if (shaders[0]->vk.stage == MESA_SHADER_COMPUTE) {
+       struct kk_shader *s = shaders[0];
+       uint32_t local_size_threads = s->info.cs.local_size.x *
+@@ -1814,6 +1879,9 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+       if (shader_count != total_shaders)
+          kk_shader_destroy(&dev->vk, shaders[shader_count], pAllocator);
+    }
++   atomic_fetch_add(&g_kk_mtl_gfx_ns, kk_shader_now_ns() - t_mid);
++   kk_shader_leave();
++   kk_shader_maybe_log_stats();
+ 
+    if (result != VK_SUCCESS) {
+       for (uint32_t i = 0; i < shader_count; i++) {
+@@ -1929,15 +1997,26 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+          goto fail;
+    }
+ 
++   uint64_t t_d0 = kk_shader_now_ns();
+    if (info.stage == MESA_SHADER_COMPUTE) {
++      kk_shader_enter();
+       uint32_t local_size_threads = shader->info.cs.local_size.x *
+                                     shader->info.cs.local_size.y *
+                                     shader->info.cs.local_size.z;
+       result = kk_compile_compute_pipeline(
+          dev, &shader->msl_data[MESA_SHADER_COMPUTE], local_size_threads,
+          &shader->pipeline.cs);
++      atomic_fetch_add(&g_kk_deser_calls, 1);
++      atomic_fetch_add(&g_kk_mtl_gfx_ns, kk_shader_now_ns() - t_d0);
++      kk_shader_leave();
++      kk_shader_maybe_log_stats();
+    } else if (info.stage == MESA_SHADER_VERTEX) {
++      kk_shader_enter();
+       result = kk_compile_graphics_pipeline(dev, shader);
++      atomic_fetch_add(&g_kk_deser_calls, 1);
++      atomic_fetch_add(&g_kk_mtl_gfx_ns, kk_shader_now_ns() - t_d0);
++      kk_shader_leave();
++      kk_shader_maybe_log_stats();
+    }
+ 
+    if (result != VK_SUCCESS)
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index b1e3f2e..7573d5a 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -240,6 +240,20 @@ get_sorted_vk_formats(bool force_bgra8_unorm_first, VkFormat *sorted_formats)
+    }
+ }
+ 
++static bool
++wsi_metal_format_supports_colorspace(VkFormat format, VkColorSpaceKHR cs)
++{
++   bool is_hdr_cs =
++      cs == VK_COLOR_SPACE_HDR10_ST2084_EXT ||
++      cs == VK_COLOR_SPACE_HDR10_HLG_EXT ||
++      cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ||
++      cs == VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT;
++   if (!is_hdr_cs)
++      return true;
++   return format != VK_FORMAT_B8G8R8A8_SRGB &&
++          format != VK_FORMAT_B8G8R8A8_UNORM;
++}
++
+ static VkResult
+ wsi_metal_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+                                  struct wsi_device *wsi_device,
+@@ -258,6 +272,9 @@ wsi_metal_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
+       for (unsigned j = 0; j < color_space_count; j++) {
++         if (!wsi_metal_format_supports_colorspace(sorted_formats[i],
++                                                   available_surface_color_spaces[j]))
++            continue;
+          vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
+             f->format = sorted_formats[i];
+             f->colorSpace = available_surface_color_spaces[j];
+@@ -287,6 +304,9 @@ wsi_metal_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
+       for (unsigned j = 0; j < color_space_count; j++) {
++         if (!wsi_metal_format_supports_colorspace(sorted_formats[i],
++                                                   available_surface_color_spaces[j]))
++            continue;
+          vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
+             assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+             f->surfaceFormat.format = sorted_formats[i];
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 6308d70..f237124 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -174,7 +174,11 @@
+       metal_layer.pixelFormat = metal_format;
+ 
+       metal_layer.colorspace = cg_color_space;
+-      metal_layer.wantsExtendedDynamicRangeContent = wants_edr && vk_format_is_float(format);
++      bool format_supports_edr =
++         vk_format_is_float(format) ||
++         format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
++         format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
++      metal_layer.wantsExtendedDynamicRangeContent = wants_edr && format_supports_edr;
+       /* Needs release: https://github.com/KhronosGroup/MoltenVK/issues/940 */
+       CGColorSpaceRelease(cg_color_space);
+    }
