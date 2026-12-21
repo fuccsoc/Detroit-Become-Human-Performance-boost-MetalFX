@@ -180,6 +180,22 @@ bash scripts/launch_detroit.sh --backend detroit-mvk --opt-all --timeout 0
 - **MoltenVK** (The Brenwill Workshop / Khronos Group) and **DiAvisoo/MoltenVK-Detroit** — Detroit-specific MoltenVK patches & `.metallib` disk cache inspiration.
 - **Sikarugir (`gcenx`)** & **Wine** — macOS Wine wrapper infrastructure.
 
+☕ ## Support the Project
+
+I build software primarily to solve my own problems and share it freely with anyone who might find it useful.
+
+If this project saved you time, money, or simply made your day a little better, consider contributing towards my AI subscriptions and development expenses:
+
+USDC (Polygon / PoL): 0xb83C3fd5Bd1EFA26BD55918A62061056A6311dB9
+USDT (Tron / TRC-20): THfd1RnKDYW5p35uhXDui7SSqKpxjtbZVL
+ZEC (Zcash): t1XHYbfc2QX2XkRnFxPk6pedkPDdh6hTn6N
+BCH (Bitcoin Cash): qpa8cg3elkv6gaugw72xe7mncsup3fkr9q78jqvatw
+Donations are entirely optional. No features are locked behind a paywall, and no donation is required to use the software.
+
+Contributions, bug reports, feedback, and GitHub stars are equally appreciated.
+
+Enjoy the software. Make it your own. Share it with others.
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
