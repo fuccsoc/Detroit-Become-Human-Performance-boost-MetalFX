@@ -31,8 +31,14 @@ def default_game_dir(wrapper: str | None) -> Path:
     env_game = os.environ.get("DETROIT_GAME_DIR")
     if env_game:
         return Path(env_game)
-    w = Path(wrapper or os.environ.get("DETROIT_WRAPPER") or Path.home() / "Applications/Sikarugir/Steam.app")
-    return w / "Contents/SharedSupport/prefix/drive_c/Program Files (x86)/Steam/steamapps/common/Detroit Become Human"
+    if wrapper or os.environ.get("DETROIT_WRAPPER"):
+        w = Path(wrapper or os.environ["DETROIT_WRAPPER"])
+        return w / "Contents/SharedSupport/prefix/drive_c/Program Files (x86)/Steam/steamapps/common/Detroit Become Human"
+    sikarugir = Path.home() / "Applications/Sikarugir/Steam.app/Contents/SharedSupport/prefix/drive_c/Program Files (x86)/Steam/steamapps/common/Detroit Become Human"
+    if sikarugir.is_dir():
+        return sikarugir
+    cx_bottle = os.environ.get("DETROIT_CX_BOTTLE", "Steam")
+    return Path.home() / f"Library/Application Support/CrossOver/Bottles/{cx_bottle}/drive_c/Program Files (x86)/Steam/steamapps/common/Detroit Become Human"
 
 
 def find_occurrences(data: bytes, needle: bytes) -> list[int]:

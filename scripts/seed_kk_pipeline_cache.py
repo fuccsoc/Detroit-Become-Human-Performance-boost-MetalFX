@@ -38,8 +38,15 @@ KK_ICD = os.path.join(PROJECT_DIR, "backends/kosmickrisp-universal/kosmickrisp_u
 def query_kk_props():
     env = os.environ.copy()
     env["VK_DRIVER_FILES"] = KK_ICD
+    local_loader_dir = os.path.join(PROJECT_DIR, "backends/vulkan-loader")
+    local_vkinfo = os.path.join(local_loader_dir, "vulkaninfo")
+    if os.path.isfile(local_vkinfo):
+        vkinfo_bin = local_vkinfo
+        env["DYLD_LIBRARY_PATH"] = local_loader_dir + (":" + env["DYLD_LIBRARY_PATH"] if env.get("DYLD_LIBRARY_PATH") else "")
+    else:
+        vkinfo_bin = "/usr/local/bin/vulkaninfo"
     out = subprocess.check_output(
-        ["arch", "-x86_64", "/usr/local/bin/vulkaninfo"],
+        ["arch", "-x86_64", vkinfo_bin],
         env=env,
         stderr=subprocess.DEVNULL,
         text=True,

@@ -2,6 +2,10 @@
 .DS_Store
 build/
 dist/
+bin/
+downloads/
+third_party/
+THIRD_PARTY_LICENSES.txt
 .venv_mesa/
 
 # Large third-party sources, compiled driver binaries & shader caches
@@ -9,6 +13,7 @@ backends/mesa/
 backends/kosmickrisp-stage1/
 backends/kosmickrisp-universal/
 backends/moltenvk-detroit/
+backends/vulkan-loader/
 cache/
 logs/
 traces/

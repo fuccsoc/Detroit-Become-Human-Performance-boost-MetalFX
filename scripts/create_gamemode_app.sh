@@ -58,10 +58,12 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+${EXTRA_ENV:-}
 exec bash "${PROJECT_DIR}/scripts/launch_detroit.sh" \\
     --backend "${BACKEND}" \\
     --opt-all \\
     --timeout 0 \\
+    --exec \\
     ${EXTRA_FLAGS} \\
     --label "gamemode_${BACKEND}"
 EOF
@@ -70,11 +72,13 @@ EOF
     echo "Created launcher: $APP_DIR"
 }
 
-make_app "Detroit-Metal4" "com.detroitmac.launcher.metal4" "kosmickrisp" "--no-hud"
-make_app "Detroit-Metal4-HUD" "com.detroitmac.launcher.metal4hud" "kosmickrisp" ""
-make_app "Detroit-MoltenVK-Opt" "com.detroitmac.launcher.moltenvk" "detroit-mvk" "--no-hud"
-make_app "Detroit-MoltenVK-MetalFX" "com.detroitmac.launcher.moltenvk.metalfx" "detroit-mvk" "--metalfx 1.0 --metalfx-retina --no-hud"
-make_app "Detroit-MoltenVK-MetalFX-HUD" "com.detroitmac.launcher.moltenvk.metalfxhud" "detroit-mvk" "--metalfx 1.0 --metalfx-retina"
+EXTRA_ENV="" make_app "Detroit-Metal4" "com.detroitmac.launcher.metal4" "kosmickrisp" "--no-hud"
+EXTRA_ENV="" make_app "Detroit-Metal4-HUD" "com.detroitmac.launcher.metal4hud" "kosmickrisp" ""
+EXTRA_ENV="" make_app "Detroit-MoltenVK-Opt" "com.detroitmac.launcher.moltenvk" "detroit-mvk" "--no-hud"
+# CrossOver runs with RetinaMode=y (native 3024x1964 layer), so omit --metalfx-retina to avoid double-scaling.
+# Setting in-game resolution below native Retina (e.g. 1920x1200 or 1512x982) triggers MetalFX Spatial -> 3024x1964.
+EXTRA_ENV="" make_app "Detroit-MoltenVK-MetalFX" "com.detroitmac.launcher.moltenvk.metalfx" "detroit-mvk" "--metalfx 1.0 --no-hud"
+EXTRA_ENV="" make_app "Detroit-MoltenVK-MetalFX-HUD" "com.detroitmac.launcher.moltenvk.metalfxhud" "detroit-mvk" "--metalfx 1.0"
 
 echo ""
 echo "Double-click any app in $DIST_DIR to launch Detroit: Become Human!"

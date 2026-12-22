@@ -15,6 +15,7 @@ add_library(MoltenVK SHARED
 )
 
 target_include_directories(MoltenVK PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Vulkan-Headers/include"
     /usr/local/include
 )
 

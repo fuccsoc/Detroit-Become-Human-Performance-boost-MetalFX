@@ -109,7 +109,9 @@ struct DeviceDispatch {
     VkQueue primary_queue = VK_NULL_HANDLE;
     uint32_t graphics_queue_family = 0;
     bool has_metal_objects = false;
+    bool has_ext_mem_metal = false;
     void* mtl_device = nullptr;
+    void* standalone_mtl_queue = nullptr;
     std::mutex mtl_queue_mutex;
     std::unordered_map<VkQueue, void*> mtl_queues;
 
@@ -117,6 +119,7 @@ struct DeviceDispatch {
     PFN_vkDestroyDevice destroy_device = nullptr;
     PFN_vkGetDeviceQueue get_device_queue = nullptr;
     PFN_vkExportMetalObjectsEXT export_metal_objects = nullptr;
+    PFN_vkGetMemoryMetalHandleEXT get_memory_metal_handle = nullptr;
     PFN_vkCreateImage create_image = nullptr;
     PFN_vkDestroyImage destroy_image = nullptr;
     PFN_vkGetImageMemoryRequirements get_image_memory_requirements = nullptr;
@@ -176,17 +179,21 @@ struct VirtualSwapchain {
     VkDevice device = VK_NULL_HANDLE;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR real_swapchain = VK_NULL_HANDLE;
+    bool direct_present = false;
     DetroitMetalFXScaler* mfx = nullptr;
     std::vector<VkImage> images;
     std::vector<VkDeviceMemory> memories;
+    std::vector<VkFence> slot_render_fences;
     std::vector<VkImage> real_images;
     VkImage upscaled_image = VK_NULL_HANDLE;
     VkDeviceMemory upscaled_memory = VK_NULL_HANDLE;
     VkCommandPool copy_pool = VK_NULL_HANDLE;
     VkCommandBuffer copy_cmds[kRingSize] = {};
     VkFence copy_fences[kRingSize] = {};
+    VkFence render_done_fence = VK_NULL_HANDLE;
     VkSemaphore real_acquire_sems[kRingSize] = {};
     VkSemaphore real_present_sems[kRingSize] = {};
+    std::vector<void*> retained_mtl_objs;
     uint32_t ring_idx = 0;
     uint32_t render_w = 0;
     uint32_t render_h = 0;
@@ -865,6 +872,7 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateDevice(
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
 
     bool enable_metal_objects = false;
+    bool enable_ext_mem_metal = false;
     VkDeviceCreateInfo mod_ci{};
     std::vector<const char*> dev_exts;
     VkExportMetalObjectCreateInfoEXT exp_dev_info{};
@@ -879,12 +887,14 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateDevice(
                 for (const auto& ep : props) {
                     if (std::strcmp(ep.extensionName, VK_EXT_METAL_OBJECTS_EXTENSION_NAME) == 0) {
                         enable_metal_objects = true;
-                        break;
+                    } else if (std::strcmp(ep.extensionName, VK_EXT_EXTERNAL_MEMORY_METAL_EXTENSION_NAME) == 0) {
+                        enable_ext_mem_metal = true;
                     }
                 }
             }
         }
         if (enable_metal_objects) {
+            enable_ext_mem_metal = false;
             mod_ci = *pCreateInfo;
             bool already = false;
             for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
@@ -906,8 +916,23 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateDevice(
             exp_dev_info.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_DEVICE_BIT_EXT;
             mod_ci.pNext = &exp_dev_info;
             ci_to_use = &mod_ci;
+        } else if (enable_ext_mem_metal) {
+            mod_ci = *pCreateInfo;
+            bool already = false;
+            for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+                dev_exts.push_back(pCreateInfo->ppEnabledExtensionNames[i]);
+                if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i], VK_EXT_EXTERNAL_MEMORY_METAL_EXTENSION_NAME) == 0) {
+                    already = true;
+                }
+            }
+            if (!already) {
+                dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_METAL_EXTENSION_NAME);
+            }
+            mod_ci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+            mod_ci.ppEnabledExtensionNames = dev_exts.data();
+            ci_to_use = &mod_ci;
         } else {
-            std::fprintf(stderr, "[detroit-metalfx] Backend does not advertise VK_EXT_metal_objects; MetalFX proxy disabled for this device\n");
+            std::fprintf(stderr, "[detroit-metalfx] Backend does not advertise VK_EXT_metal_objects or VK_EXT_external_memory_metal; MetalFX proxy disabled\n");
         }
     }
 
@@ -918,6 +943,7 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateDevice(
         dd.device = *pDevice;
         dd.physical_device = physicalDevice;
         dd.has_metal_objects = enable_metal_objects;
+        dd.has_ext_mem_metal = enable_ext_mem_metal;
         PFN_vkGetDeviceProcAddr gdpa = st.real_gdpa;
         if (!gdpa) {
             for (const auto& kv : st.instances) {
@@ -931,6 +957,7 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateDevice(
             dd.destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(gdpa(*pDevice, "vkDestroyDevice"));
             dd.get_device_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(*pDevice, "vkGetDeviceQueue"));
             dd.export_metal_objects = reinterpret_cast<PFN_vkExportMetalObjectsEXT>(gdpa(*pDevice, "vkExportMetalObjectsEXT"));
+            dd.get_memory_metal_handle = reinterpret_cast<PFN_vkGetMemoryMetalHandleEXT>(gdpa(*pDevice, "vkGetMemoryMetalHandleEXT"));
             dd.create_image = reinterpret_cast<PFN_vkCreateImage>(gdpa(*pDevice, "vkCreateImage"));
             dd.destroy_image = reinterpret_cast<PFN_vkDestroyImage>(gdpa(*pDevice, "vkDestroyImage"));
             dd.get_image_memory_requirements = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(gdpa(*pDevice, "vkGetImageMemoryRequirements"));
@@ -998,6 +1025,11 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateDevice(
                 dd.mtl_device = dev_out.mtlDevice;
                 std::fprintf(stderr, "[detroit-metalfx] Exported MTLDevice=%p (scale=%.2f retina=%d)\n",
                              dd.mtl_device, st.opt_metalfx_scale, st.opt_metalfx_retina ? 1 : 0);
+            } else if (dd.has_ext_mem_metal && dd.get_memory_metal_handle) {
+                dd.mtl_device = detroit_metalfx_create_default_device();
+                dd.standalone_mtl_queue = detroit_metalfx_create_command_queue(dd.mtl_device);
+                std::fprintf(stderr, "[detroit-metalfx] Using VK_EXT_external_memory_metal (KosmicKrisp) MTLDevice=%p queue=%p (scale=%.2f retina=%d)\n",
+                             dd.mtl_device, dd.standalone_mtl_queue, st.opt_metalfx_scale, st.opt_metalfx_retina ? 1 : 0);
             }
         }
         st.primary_device.store(&dd, std::memory_order_release);
@@ -1585,7 +1617,21 @@ void destroy_virtual_swapchain_resources(DeviceDispatch* dd, VirtualSwapchain& v
         detroit_metalfx_destroy_scaler(vsc.mfx);
         vsc.mfx = nullptr;
     }
+    for (void* obj : vsc.retained_mtl_objs) {
+        detroit_metalfx_release_obj(obj);
+    }
+    vsc.retained_mtl_objs.clear();
     if (dd) {
+        if (vsc.render_done_fence != VK_NULL_HANDLE && dd->destroy_fence) {
+            dd->destroy_fence(dd->device, vsc.render_done_fence, nullptr);
+            vsc.render_done_fence = VK_NULL_HANDLE;
+        }
+        for (VkFence f : vsc.slot_render_fences) {
+            if (f != VK_NULL_HANDLE && dd->destroy_fence) {
+                dd->destroy_fence(dd->device, f, nullptr);
+            }
+        }
+        vsc.slot_render_fences.clear();
         for (uint32_t i = 0; i < VirtualSwapchain::kRingSize; ++i) {
             if (vsc.copy_fences[i] != VK_NULL_HANDLE && dd->destroy_fence) {
                 dd->destroy_fence(dd->device, vsc.copy_fences[i], nullptr);
@@ -1644,14 +1690,22 @@ bool create_exported_vk_image(DeviceDispatch* dd,
                               const uint32_t* qf_indices,
                               VkImage* out_img,
                               VkDeviceMemory* out_mem,
-                              void** out_mtl_tex) {
+                              void** out_mtl_tex,
+                              bool* out_retained) {
+    if (out_retained) *out_retained = false;
     VkExportMetalObjectCreateInfoEXT exp_tex{};
-    exp_tex.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
-    exp_tex.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT;
-
+    VkExternalMemoryImageCreateInfo ext_mem_img{};
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.pNext = &exp_tex;
+    if (dd->has_metal_objects) {
+        exp_tex.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
+        exp_tex.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT;
+        ici.pNext = &exp_tex;
+    } else if (dd->has_ext_mem_metal) {
+        ext_mem_img.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        ext_mem_img.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+        ici.pNext = &ext_mem_img;
+    }
     ici.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = format;
@@ -1673,10 +1727,20 @@ bool create_exported_vk_image(DeviceDispatch* dd,
 
     VkMemoryRequirements req{};
     dd->get_image_memory_requirements(device, img, &req);
+    VkMemoryDedicatedAllocateInfo ded_ai{};
+    VkExportMemoryAllocateInfo exp_mem_ai{};
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = find_device_local_mem_type(dd, req.memoryTypeBits);
+    if (dd->has_ext_mem_metal) {
+        ded_ai.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        ded_ai.image = img;
+        exp_mem_ai.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        exp_mem_ai.pNext = &ded_ai;
+        exp_mem_ai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+        mai.pNext = &exp_mem_ai;
+    }
     VkDeviceMemory mem = VK_NULL_HANDLE;
     if (dd->allocate_memory(device, &mai, nullptr, &mem) != VK_SUCCESS || mem == VK_NULL_HANDLE) {
         dd->destroy_image(device, img, nullptr);
@@ -1689,15 +1753,29 @@ bool create_exported_vk_image(DeviceDispatch* dd,
         return false;
     }
 
-    VkExportMetalTextureInfoEXT tinfo{};
-    tinfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT;
-    tinfo.image = img;
-    tinfo.plane = VK_IMAGE_ASPECT_COLOR_BIT;
-    VkExportMetalObjectsInfoEXT objs{};
-    objs.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT;
-    objs.pNext = &tinfo;
-    dd->export_metal_objects(device, &objs);
-    if (!tinfo.mtlTexture) {
+    void* mtl_tex = nullptr;
+    if (dd->has_metal_objects && dd->export_metal_objects) {
+        VkExportMetalTextureInfoEXT tinfo{};
+        tinfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT;
+        tinfo.image = img;
+        tinfo.plane = VK_IMAGE_ASPECT_COLOR_BIT;
+        VkExportMetalObjectsInfoEXT objs{};
+        objs.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT;
+        objs.pNext = &tinfo;
+        dd->export_metal_objects(device, &objs);
+        mtl_tex = tinfo.mtlTexture;
+    } else if (dd->has_ext_mem_metal && dd->get_memory_metal_handle) {
+        VkMemoryGetMetalHandleInfoEXT gmhi{};
+        gmhi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_METAL_HANDLE_INFO_EXT;
+        gmhi.memory = mem;
+        gmhi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+        void* heap_handle = nullptr;
+        if (dd->get_memory_metal_handle(device, &gmhi, &heap_handle) == VK_SUCCESS && heap_handle) {
+            mtl_tex = detroit_metalfx_texture_from_heap(heap_handle, w, h, format);
+            if (mtl_tex && out_retained) *out_retained = true;
+        }
+    }
+    if (!mtl_tex) {
         dd->destroy_image(device, img, nullptr);
         dd->free_memory(device, mem, nullptr);
         return false;
@@ -1705,7 +1783,7 @@ bool create_exported_vk_image(DeviceDispatch* dd,
 
     *out_img = img;
     *out_mem = mem;
-    *out_mtl_tex = tinfo.mtlTexture;
+    *out_mtl_tex = mtl_tex;
     return true;
 }
 
@@ -1729,9 +1807,12 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateSwapchainKHR(
         }
     }
 
-    // Attempt MetalFX Spatial proxy backed by a REAL MoltenVK swapchain
+    // Attempt MetalFX Spatial proxy backed by a REAL MoltenVK or KosmicKrisp swapchain
+    const bool mfx_backend_ready =
+        (dd->has_metal_objects && dd->export_metal_objects) ||
+        (dd->has_ext_mem_metal && dd->get_memory_metal_handle && dd->standalone_mtl_queue);
     if (st.opt_metalfx_scale > 0.0f && pCreateInfo && pSwapchain &&
-        dd->has_metal_objects && dd->mtl_device && dd->export_metal_objects &&
+        mfx_backend_ready && dd->mtl_device &&
         dd->create_image && dd->allocate_memory && dd->bind_image_memory &&
         dd->get_image_memory_requirements && dd->create_command_pool &&
         dd->allocate_command_buffers && dd->begin_command_buffer && dd->end_command_buffer &&
@@ -1742,25 +1823,33 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateSwapchainKHR(
         uint32_t render_w = pCreateInfo->imageExtent.width;
         uint32_t render_h = pCreateInfo->imageExtent.height;
         uint32_t target_w = 0, target_h = 0;
-        {
-            std::lock_guard<std::mutex> lk(st.mfx_mutex);
-            auto it = st.surface_native_extents.find(pCreateInfo->surface);
-            if (it != st.surface_native_extents.end()) {
-                target_w = it->second.first;
-                target_h = it->second.second;
-            }
-        }
-        if (target_w == 0 || target_h == 0) {
-            detroit_metalfx_get_surface_extent(pCreateInfo->surface, false, &target_w, &target_h);
-        }
-        if (target_w == 0 || target_h == 0) {
-            target_w = render_w;
-            target_h = render_h;
-        }
         if (st.opt_metalfx_retina) {
-            target_w = align2_u32(static_cast<uint32_t>(std::lround(static_cast<double>(target_w) * st.opt_metalfx_out_scale)));
-            target_h = align2_u32(static_cast<uint32_t>(std::lround(static_cast<double>(target_h) * st.opt_metalfx_out_scale)));
+            // Always derive Retina target from logical layer bounds in points (prevents 2x->4x->8x blowup on recreate!)
+            uint32_t log_w = 0, log_h = 0;
+            if (detroit_metalfx_get_logical_bounds(pCreateInfo->surface, &log_w, &log_h)) {
+                target_w = align2_u32(static_cast<uint32_t>(std::lround(static_cast<double>(log_w) * st.opt_metalfx_out_scale)));
+                target_h = align2_u32(static_cast<uint32_t>(std::lround(static_cast<double>(log_h) * st.opt_metalfx_out_scale)));
+            } else {
+                target_w = align2_u32(static_cast<uint32_t>(std::lround(static_cast<double>(render_w) * st.opt_metalfx_out_scale)));
+                target_h = align2_u32(static_cast<uint32_t>(std::lround(static_cast<double>(render_h) * st.opt_metalfx_out_scale)));
+            }
             detroit_metalfx_prepare_layer_scale(pCreateInfo->surface, target_w, target_h);
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(st.mfx_mutex);
+                auto it = st.surface_native_extents.find(pCreateInfo->surface);
+                if (it != st.surface_native_extents.end()) {
+                    target_w = it->second.first;
+                    target_h = it->second.second;
+                }
+            }
+            if (target_w == 0 || target_h == 0) {
+                detroit_metalfx_get_surface_extent(pCreateInfo->surface, false, &target_w, &target_h);
+            }
+            if (target_w == 0 || target_h == 0) {
+                target_w = render_w;
+                target_h = render_h;
+            }
         }
 
         // Query MoltenVK's real surface capabilities (clamp to maxImageExtent, don't overwrite Retina target)
@@ -1800,8 +1889,80 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateSwapchainKHR(
             vsc->out_h = out_h;
             vsc->real_w = real_w;
             vsc->real_h = real_h;
+            vsc->direct_present = dd->has_ext_mem_metal;
 
             bool ok = true;
+
+            if (vsc->direct_present) {
+                // Direct-to-CAMetalLayer path (KosmicKrisp / Metal 4):
+                // No real_swapchain, no upscaled_image, no Vulkan copy_cmds — zero extra 3K copies!
+                std::vector<void*> src_mtl_textures;
+                src_mtl_textures.reserve(img_count);
+                for (uint32_t i = 0; ok && i < img_count; ++i) {
+                    VkImage img = VK_NULL_HANDLE;
+                    VkDeviceMemory mem = VK_NULL_HANDLE;
+                    void* mtl_tex = nullptr;
+                    bool retained = false;
+                    VkImageUsageFlags src_usage = pCreateInfo->imageUsage |
+                                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                  VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                    if (!create_exported_vk_image(dd, device, pCreateInfo->imageFormat,
+                                                  render_w, render_h, pCreateInfo->imageArrayLayers,
+                                                  src_usage, pCreateInfo->imageSharingMode,
+                                                  pCreateInfo->queueFamilyIndexCount, pCreateInfo->pQueueFamilyIndices,
+                                                  &img, &mem, &mtl_tex, &retained)) {
+                        ok = false;
+                        break;
+                    }
+                    VkFence rf = VK_NULL_HANDLE;
+                    VkFenceCreateInfo rfci{};
+                    rfci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+                    if (dd->create_fence(device, &rfci, nullptr, &rf) != VK_SUCCESS) {
+                        ok = false;
+                        break;
+                    }
+                    vsc->images.push_back(img);
+                    vsc->memories.push_back(mem);
+                    vsc->slot_render_fences.push_back(rf);
+                    src_mtl_textures.push_back(mtl_tex);
+                    if (retained) vsc->retained_mtl_objs.push_back(mtl_tex);
+                }
+
+                if (ok) {
+                    vsc->mfx = detroit_metalfx_create_direct_scaler(
+                        dd->mtl_device,
+                        pCreateInfo->surface,
+                        render_w, render_h,
+                        out_w, out_h,
+                        pCreateInfo->imageFormat,
+                        pCreateInfo->presentMode,
+                        img_count,
+                        src_mtl_textures.data());
+                    if (vsc->mfx) {
+                        VkSwapchainKHR fake_handle = reinterpret_cast<VkSwapchainKHR>(vsc.get());
+                        {
+                            std::lock_guard<std::mutex> lk(st.mfx_mutex);
+                            st.virtual_swapchains[fake_handle] = std::move(vsc);
+                        }
+                        *pSwapchain = fake_handle;
+                        st.swapchains_created.fetch_add(1, std::memory_order_relaxed);
+                        st.last_swapchain_w.store(out_w, std::memory_order_relaxed);
+                        st.last_swapchain_h.store(out_h, std::memory_order_relaxed);
+                        std::fprintf(stderr,
+                                     "[detroit-vk-proxy] vkCreateSwapchainKHR [MetalFX DIRECT ASYNC] render=%ux%u -> mfx=%ux%u format=%d colorSpace=%d presentMode=%d images=%u\n",
+                                     render_w, render_h, out_w, out_h,
+                                     static_cast<int>(pCreateInfo->imageFormat),
+                                     static_cast<int>(pCreateInfo->imageColorSpace),
+                                     static_cast<int>(pCreateInfo->presentMode),
+                                     img_count);
+                        return VK_SUCCESS;
+                    }
+                }
+                destroy_virtual_swapchain_resources(dd, *vsc);
+                std::fprintf(stderr, "[detroit-metalfx] Direct async setup failed for %ux%u; falling back\n", render_w, render_h);
+            } else {
 
             // 1. Create REAL MoltenVK swapchain at real_w x real_h
             VkSwapchainCreateInfoKHR real_ci = *pCreateInfo;
@@ -1833,6 +1994,7 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateSwapchainKHR(
                 VkImage img = VK_NULL_HANDLE;
                 VkDeviceMemory mem = VK_NULL_HANDLE;
                 void* mtl_tex = nullptr;
+                bool retained = false;
                 VkImageUsageFlags src_usage = pCreateInfo->imageUsage |
                                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                               VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -1842,18 +2004,20 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateSwapchainKHR(
                                               render_w, render_h, pCreateInfo->imageArrayLayers,
                                               src_usage, pCreateInfo->imageSharingMode,
                                               pCreateInfo->queueFamilyIndexCount, pCreateInfo->pQueueFamilyIndices,
-                                              &img, &mem, &mtl_tex)) {
+                                              &img, &mem, &mtl_tex, &retained)) {
                     ok = false;
                     break;
                 }
                 vsc->images.push_back(img);
                 vsc->memories.push_back(mem);
                 src_mtl_textures.push_back(mtl_tex);
+                if (retained) vsc->retained_mtl_objs.push_back(mtl_tex);
             }
 
             // 3. Create Private upscaled VkImage at out_w x out_h (MetalFX writes directly here!)
             void* dst_mtl_tex = nullptr;
             if (ok) {
+                bool dst_retained = false;
                 VkImageUsageFlags up_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                              VK_IMAGE_USAGE_SAMPLED_BIT |
                                              VK_IMAGE_USAGE_STORAGE_BIT |
@@ -1862,8 +2026,10 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateSwapchainKHR(
                 if (!create_exported_vk_image(dd, device, pCreateInfo->imageFormat,
                                               out_w, out_h, 1, up_usage,
                                               VK_SHARING_MODE_EXCLUSIVE, 0, nullptr,
-                                              &vsc->upscaled_image, &vsc->upscaled_memory, &dst_mtl_tex)) {
+                                              &vsc->upscaled_image, &vsc->upscaled_memory, &dst_mtl_tex, &dst_retained)) {
                     ok = false;
+                } else if (dst_retained) {
+                    vsc->retained_mtl_objs.push_back(dst_mtl_tex);
                 }
             }
 
@@ -1900,6 +2066,13 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateSwapchainKHR(
                     break;
                 }
             }
+            if (ok && dd->has_ext_mem_metal) {
+                VkFenceCreateInfo rfci{};
+                rfci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+                if (dd->create_fence(device, &rfci, nullptr, &vsc->render_done_fence) != VK_SUCCESS) {
+                    ok = false;
+                }
+            }
 
             // 5. Create MTLFXSpatialScaler targeting upscaled_image's Private MTLTexture
             if (ok) {
@@ -1934,6 +2107,7 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateSwapchainKHR(
             destroy_virtual_swapchain_resources(dd, *vsc);
             std::fprintf(stderr, "[detroit-metalfx] Falling back to native swapchain for %ux%u (real_caps=%ux%u)\n",
                          render_w, render_h, real_w, real_h);
+            }  // else (!direct_present)
         }
     }
 
@@ -1945,6 +2119,7 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateSwapchainKHR(
         ci_use = &fallback_ci;
     }
 
+    flush_pending_submits(VK_NULL_HANDLE);
     VkResult res = dd->create_swapchain(device, ci_use, pAllocator, pSwapchain);
     if (res == VK_SUCCESS && pCreateInfo) {
         st.swapchains_created.fetch_add(1, std::memory_order_relaxed);
@@ -1983,6 +2158,7 @@ VKAPI_ATTR void VKAPI_CALL proxy_vkDestroySwapchainKHR(
         destroy_virtual_swapchain_resources(dd, *vsc);
         return;
     }
+    flush_pending_submits(VK_NULL_HANDLE);
     if (dd && dd->destroy_swapchain) dd->destroy_swapchain(device, swapchain, pAllocator);
 }
 
@@ -2182,23 +2358,71 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkQueuePresentKHR(
                 vsc = it->second.get();
             }
         }
-        if (vsc && vsc->mfx && vsc->real_swapchain != VK_NULL_HANDLE) {
+        if (vsc && vsc->mfx && vsc->direct_present) {
             handled_virtual = true;
-            // 1. Consume Detroit's wait semaphores on queue (with synchronous submits, prior frame is committed to MTLCommandQueue)
-            if (dd->queue_submit && pPresentInfo->waitSemaphoreCount > 0 && pPresentInfo->pWaitSemaphores) {
+            uint32_t slot = pPresentInfo->pImageIndices[0];
+            if (slot < vsc->slot_render_fences.size() && dd->queue_submit && dd->standalone_mtl_queue) {
+                VkFence rf = vsc->slot_render_fences[slot];
+                dd->reset_fences(vsc->device, 1, &rf);
+
                 std::vector<VkPipelineStageFlags> stages(pPresentInfo->waitSemaphoreCount,
                                                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
                 VkSubmitInfo wait_si{};
                 wait_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                wait_si.waitSemaphoreCount = pPresentInfo->waitSemaphoreCount;
-                wait_si.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
-                wait_si.pWaitDstStageMask = stages.data();
-                dd->queue_submit(queue, 1, &wait_si, VK_NULL_HANDLE);
+                if (pPresentInfo->waitSemaphoreCount > 0 && pPresentInfo->pWaitSemaphores) {
+                    wait_si.waitSemaphoreCount = pPresentInfo->waitSemaphoreCount;
+                    wait_si.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
+                    wait_si.pWaitDstStageMask = stages.data();
+                }
+                dd->queue_submit(queue, 1, &wait_si, rf);
+
+                struct FenceWaitCtx {
+                    DeviceDispatch* dd;
+                    VkDevice device;
+                    VkFence fence;
+                };
+                auto* ctx = new FenceWaitCtx{dd, vsc->device, rf};
+                auto wait_cb = [](void* p) {
+                    auto* c = static_cast<FenceWaitCtx*>(p);
+                    if (c && c->dd && c->dd->wait_for_fences) {
+                        c->dd->wait_for_fences(c->device, 1, &c->fence, VK_TRUE, 2000000000ULL);
+                    }
+                    delete c;
+                };
+                if (detroit_metalfx_present_direct_async(vsc->mfx, slot, dd->standalone_mtl_queue, wait_cb, ctx)) {
+                    st.metalfx_frames.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    delete ctx;
+                }
+                if (pPresentInfo->pResults) pPresentInfo->pResults[0] = VK_SUCCESS;
+                res = VK_SUCCESS;
+            }
+        } else if (vsc && vsc->mfx && vsc->real_swapchain != VK_NULL_HANDLE) {
+            handled_virtual = true;
+            // 1. Consume Detroit's wait semaphores on queue; for standalone Metal queue (KosmicKrisp),
+            //    signal render_done_fence and wait so render writes to src[slot] finish before MetalFX reads it.
+            const bool use_standalone = (dd->has_ext_mem_metal && dd->standalone_mtl_queue != nullptr);
+            if (dd->queue_submit && (use_standalone || (pPresentInfo->waitSemaphoreCount > 0 && pPresentInfo->pWaitSemaphores))) {
+                std::vector<VkPipelineStageFlags> stages(pPresentInfo->waitSemaphoreCount,
+                                                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                VkSubmitInfo wait_si{};
+                wait_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                if (pPresentInfo->waitSemaphoreCount > 0 && pPresentInfo->pWaitSemaphores) {
+                    wait_si.waitSemaphoreCount = pPresentInfo->waitSemaphoreCount;
+                    wait_si.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
+                    wait_si.pWaitDstStageMask = stages.data();
+                }
+                VkFence wait_fence = use_standalone ? vsc->render_done_fence : VK_NULL_HANDLE;
+                dd->queue_submit(queue, 1, &wait_si, wait_fence);
+                if (use_standalone && wait_fence != VK_NULL_HANDLE) {
+                    dd->wait_for_fences(vsc->device, 1, &wait_fence, VK_TRUE, 2000000000ULL);
+                    dd->reset_fences(vsc->device, 1, &wait_fence);
+                }
             }
 
-            // 2. Encode Apple MTLFXSpatialScaler (src[slot] -> upscaled_image) on the same MTLCommandQueue
-            void* mtl_q = get_or_export_mtl_queue(dd, queue);
-            bool mfx_ok = detroit_metalfx_encode_upscale(vsc->mfx, pPresentInfo->pImageIndices[0], mtl_q);
+            // 2. Encode Apple MTLFXSpatialScaler (src[slot] -> upscaled_image)
+            void* mtl_q = use_standalone ? dd->standalone_mtl_queue : get_or_export_mtl_queue(dd, queue);
+            bool mfx_ok = detroit_metalfx_encode_upscale(vsc->mfx, pPresentInfo->pImageIndices[0], mtl_q, use_standalone);
 
             // 3. Acquire a REAL MoltenVK swapchain image, copy upscaled_image -> real_image, and call REAL dd->queue_present!
             const uint32_t r = (vsc->ring_idx++) % VirtualSwapchain::kRingSize;

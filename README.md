@@ -1,5 +1,9 @@
 # Detroit: Become Human on Apple Silicon — Vulkan Optimization Layer, MetalFX & Universal KosmicKrisp (Metal 4)
 
+> **CrossOver / CrossOver Preview + Apple M5 Pro (macOS 26.7.4) support:**  
+> Also supports **CrossOver / CrossOver Preview** out of the box (zero modifications to `CrossOver.app`), **swapchain submit-batch flush safety**, experimental **KosmicKrisp MetalFX Spatial** (`VK_EXT_external_memory_metal` + direct async `CAMetalLayer` presentation), a **live precompile dashboard** (`scripts/watch_precompile.py`), and **Apple M5 Pro benchmarks & configuration notes**.  
+> **Full CrossOver + M5 Pro guide & results:** see **[`docs/CROSSOVER_M5_PRO_NOTES.md`](docs/CROSSOVER_M5_PRO_NOTES.md)**.
+
 A non-destructive, open-source optimization toolkit, C++ Vulkan optimization/telemetry layer with **Apple MetalFX Spatial** upscaling, cutscene DoF blur & reboot-cache fixes, and a patched **Universal (`x86_64 + arm64`) Mesa KosmicKrisp (Vulkan 1.4 / Metal 4)** build pipeline for running the Windows (Steam) version of **Detroit: Become Human** on macOS Apple Silicon (via Sikarugir / CrossOver / Wine under Rosetta 2).
 
 > **Repository:** https://github.com/RisenSamurai/Detroit-Become-Human-Performance-boost-MetalFX  
