@@ -143,6 +143,7 @@ struct DeviceDispatch {
     PFN_vkCreateRenderPass2KHR create_render_pass2_khr = nullptr;
     PFN_vkDestroyRenderPass destroy_render_pass = nullptr;
     PFN_vkCreatePipelineCache create_pipeline_cache = nullptr;
+    PFN_vkDestroyPipelineCache destroy_pipeline_cache = nullptr;
     PFN_vkGetPipelineCacheData get_pipeline_cache_data = nullptr;
     PFN_vkCreateShaderModule create_shader_module = nullptr;
     PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;
@@ -252,6 +253,7 @@ struct TelemetryState {
     bool opt_sanitize_blend = false;
     bool opt_skip_pipeline_cache_load = false;
     bool opt_fast_pcache_size = false;
+    bool opt_noop_pcache_save = false;
     bool opt_submit_batch = false;
     bool opt_fix_hdr_formats = false;
     float opt_metalfx_scale = 0.0f;
@@ -264,10 +266,12 @@ struct TelemetryState {
     std::unordered_map<VkSwapchainKHR, std::unique_ptr<VirtualSwapchain>> virtual_swapchains;
     std::atomic<uint64_t> metalfx_frames{0};
 
-    // Fast vkGetPipelineCacheData(pData=nullptr) cache
+    // Fast vkGetPipelineCacheData(pData=nullptr) cache & no-op save header
     std::mutex pcache_size_mutex;
     std::unordered_map<VkPipelineCache, std::pair<uint64_t, size_t>> pcache_last_size;
+    std::vector<uint8_t> empty_pcache_blob;
     std::atomic<uint64_t> pcache_size_hits{0};
+    std::atomic<uint64_t> pcache_noop_saves{0};
     std::atomic<uint32_t> pool_log_count{0};
 
     uint64_t start_ns = 0;
@@ -515,12 +519,14 @@ struct TelemetryState {
             js << "    \"sanitize_blend\": " << (opt_sanitize_blend ? "true" : "false") << ",\n";
             js << "    \"skip_pipeline_cache_load\": " << (opt_skip_pipeline_cache_load ? "true" : "false") << ",\n";
             js << "    \"fast_pcache_size\": " << (opt_fast_pcache_size ? "true" : "false") << ",\n";
+            js << "    \"noop_pcache_save\": " << (opt_noop_pcache_save ? "true" : "false") << ",\n";
             js << "    \"submit_batch\": " << (opt_submit_batch ? "true" : "false") << ",\n";
             js << "    \"desc_pools_scaled\": " << desc_pools_scaled.load() << ",\n";
             js << "    \"blend_states_sanitized\": " << blend_states_sanitized.load() << ",\n";
             js << "    \"submits_coalesced\": " << submits_coalesced.load() << ",\n";
             js << "    \"pcache_skipped_loads\": " << pcache_skipped_loads.load() << ",\n";
             js << "    \"pcache_size_hits\": " << pcache_size_hits.load() << ",\n";
+            js << "    \"pcache_noop_saves\": " << pcache_noop_saves.load() << ",\n";
             js << "    \"metalfx_scale\": " << opt_metalfx_scale << ",\n";
             js << "    \"metalfx_retina\": " << (opt_metalfx_retina ? "true" : "false") << ",\n";
             js << "    \"metalfx_frames\": " << metalfx_frames.load() << "\n";
@@ -628,6 +634,9 @@ struct TelemetryState {
             if (const char* env_fast_pc = std::getenv("DETROIT_OPT_FAST_PCACHE_SIZE")) {
                 opt_fast_pcache_size = (std::strcmp(env_fast_pc, "1") == 0);
             }
+            if (const char* env_noop_pc = std::getenv("DETROIT_OPT_NOOP_PCACHE_SAVE")) {
+                opt_noop_pcache_save = (std::strcmp(env_noop_pc, "1") == 0);
+            }
             if (const char* env_batch = std::getenv("DETROIT_OPT_SUBMIT_BATCH")) {
                 opt_submit_batch = (std::strcmp(env_batch, "1") == 0);
             }
@@ -663,10 +672,11 @@ struct TelemetryState {
             }
 
             std::fprintf(stderr,
-                         "[detroit-vk-proxy] Init: icd=%s opts[pool_scale=%u sanitize_blend=%d skip_pcache=%d submit_batch=%d metalfx=%.2f retina=%d] draw_stats=%d port_enum=%d\n",
+                         "[detroit-vk-proxy] Init: icd=%s opts[pool_scale=%u sanitize_blend=%d skip_pcache=%d noop_pcache_save=%d submit_batch=%d metalfx=%.2f retina=%d] draw_stats=%d port_enum=%d\n",
                          icd_path.c_str(), opt_pool_scale,
                          opt_sanitize_blend ? 1 : 0,
                          opt_skip_pipeline_cache_load ? 1 : 0,
+                         opt_noop_pcache_save ? 1 : 0,
                          opt_submit_batch ? 1 : 0,
                          opt_metalfx_scale,
                          opt_metalfx_retina ? 1 : 0,
@@ -981,6 +991,7 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkCreateDevice(
             dd.create_render_pass2_khr = reinterpret_cast<PFN_vkCreateRenderPass2KHR>(gdpa(*pDevice, "vkCreateRenderPass2KHR"));
             dd.destroy_render_pass = reinterpret_cast<PFN_vkDestroyRenderPass>(gdpa(*pDevice, "vkDestroyRenderPass"));
             dd.create_pipeline_cache = reinterpret_cast<PFN_vkCreatePipelineCache>(gdpa(*pDevice, "vkCreatePipelineCache"));
+            dd.destroy_pipeline_cache = reinterpret_cast<PFN_vkDestroyPipelineCache>(gdpa(*pDevice, "vkDestroyPipelineCache"));
             dd.get_pipeline_cache_data = reinterpret_cast<PFN_vkGetPipelineCacheData>(gdpa(*pDevice, "vkGetPipelineCacheData"));
             dd.create_shader_module = reinterpret_cast<PFN_vkCreateShaderModule>(gdpa(*pDevice, "vkCreateShaderModule"));
             dd.create_graphics_pipelines = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(gdpa(*pDevice, "vkCreateGraphicsPipelines"));
@@ -1194,6 +1205,51 @@ VKAPI_ATTR VkResult VKAPI_CALL proxy_vkGetPipelineCacheData(
     auto* dd = get_device_dispatch(device);
     if (!dd || !dd->get_pipeline_cache_data) return VK_ERROR_INITIALIZATION_FAILED;
     auto& st = state();
+
+    // On KosmicKrisp, shaders are persistently cached in Mesa disk_cache + MTL4Archive.
+    // Returning a valid empty driver pipeline cache header eliminates gigabytes of synchronous
+    // VkPipelineCache.bin serialization stalls and prevents Detroit's 2 GB CorruptedCache reset.
+    if (st.opt_noop_pcache_save && pDataSize != nullptr) {
+        std::vector<uint8_t> hdr;
+        {
+            std::lock_guard<std::mutex> lk(st.pcache_size_mutex);
+            if (st.empty_pcache_blob.empty() && dd->create_pipeline_cache) {
+                VkPipelineCacheCreateInfo empty_ci{};
+                empty_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+                VkPipelineCache tmp_pc = VK_NULL_HANDLE;
+                if (dd->create_pipeline_cache(device, &empty_ci, nullptr, &tmp_pc) == VK_SUCCESS && tmp_pc != VK_NULL_HANDLE) {
+                    size_t sz = 0;
+                    if (dd->get_pipeline_cache_data(device, tmp_pc, &sz, nullptr) == VK_SUCCESS && sz > 0 && sz <= 4096) {
+                        std::vector<uint8_t> buf(sz);
+                        if (dd->get_pipeline_cache_data(device, tmp_pc, &sz, buf.data()) == VK_SUCCESS && sz > 0) {
+                            buf.resize(sz);
+                            st.empty_pcache_blob = std::move(buf);
+                        }
+                    }
+                    if (dd->destroy_pipeline_cache) {
+                        dd->destroy_pipeline_cache(device, tmp_pc, nullptr);
+                    }
+                }
+            }
+            hdr = st.empty_pcache_blob;
+        }
+        if (!hdr.empty()) {
+            st.pcache_save_calls.fetch_add(1, std::memory_order_relaxed);
+            st.pcache_noop_saves.fetch_add(1, std::memory_order_relaxed);
+            if (pData == nullptr) {
+                *pDataSize = hdr.size();
+                return VK_SUCCESS;
+            }
+            if (*pDataSize < hdr.size()) {
+                *pDataSize = 0;
+                return VK_INCOMPLETE;
+            }
+            std::memcpy(pData, hdr.data(), hdr.size());
+            *pDataSize = hdr.size();
+            st.pcache_saved_bytes.fetch_add(hdr.size(), std::memory_order_relaxed);
+            return VK_SUCCESS;
+        }
+    }
 
     // Detroit polls vkGetPipelineCacheData(..., pData=nullptr) thousands of times during scene loads
     // just to inspect size; cache the queried size for 10 seconds to avoid repeated cache serialization/locking.

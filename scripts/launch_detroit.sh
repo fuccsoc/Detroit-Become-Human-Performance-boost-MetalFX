@@ -54,6 +54,7 @@ OPT_POOL_SCALE=1
 OPT_SANITIZE_BLEND=0
 OPT_SKIP_PCACHE=0
 OPT_FAST_PCACHE=0
+OPT_NOOP_PCACHE_SAVE=0
 OPT_SUBMIT_BATCH=0
 OPT_FAST_MATH=0
 OPT_METALFX_SCALE="0"
@@ -73,6 +74,7 @@ Usage: $0 [options]
   --opt-sanitize-blend Disable invalid blendEnable on integer VkFormat attachments
   --opt-skip-pcache    Skip loading 994MB VkPipelineCache.bin (use .metallib cache directly)
   --opt-fast-pcache    Cache repeated vkGetPipelineCacheData(pData=NULL) size polls
+  --opt-noop-pcache-save Return minimal empty pipeline cache header on save (avoids multi-GB KosmicKrisp save stalls)
   --opt-submit-batch   Coalesce consecutive fence-less, semaphore-less vkQueueSubmits
   --opt-fast-math      Enable MVK_CONFIG_FAST_MATH_ENABLED=1 (note: changes .metallib cache key)
   --opt-all            Enable safe Track A v2 bundle (pool-scale=4, sanitize-blend, fast-pcache, submit-batch)
@@ -110,6 +112,7 @@ while [[ $# -gt 0 ]]; do
         --opt-sanitize-blend) OPT_SANITIZE_BLEND=1; shift ;;
         --opt-skip-pcache) OPT_SKIP_PCACHE=1; shift ;;
         --opt-fast-pcache) OPT_FAST_PCACHE=1; shift ;;
+        --opt-noop-pcache-save) OPT_NOOP_PCACHE_SAVE=1; shift ;;
         --opt-submit-batch) OPT_SUBMIT_BATCH=1; shift ;;
         --opt-fast-math) OPT_FAST_MATH=1; shift ;;
         --opt-all)
@@ -347,6 +350,7 @@ if [[ "$TELEMETRY" -eq 1 && -f "$PROXY_DIR/libMoltenVK.dylib" ]]; then
     export DETROIT_OPT_SANITIZE_BLEND="$OPT_SANITIZE_BLEND"
     export DETROIT_OPT_SKIP_PIPELINE_CACHE_LOAD="$OPT_SKIP_PCACHE"
     export DETROIT_OPT_FAST_PCACHE_SIZE="$OPT_FAST_PCACHE"
+    export DETROIT_OPT_NOOP_PCACHE_SAVE="${DETROIT_OPT_NOOP_PCACHE_SAVE:-$OPT_NOOP_PCACHE_SAVE}"
     export DETROIT_OPT_SUBMIT_BATCH="$OPT_SUBMIT_BATCH"
     export DETROIT_METALFX_SCALE="$OPT_METALFX_SCALE"
     export DETROIT_METALFX_RETINA="$OPT_METALFX_RETINA"

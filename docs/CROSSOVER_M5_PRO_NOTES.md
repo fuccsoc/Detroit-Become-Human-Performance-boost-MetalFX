@@ -32,8 +32,9 @@ Stock CrossOver differs from Sikarugir in several ways that broke `DYLD_FALLBACK
 - **Cache hygiene:** Auto-cleans `ShaderCache/CorruptedCache` before seeding and prunes stale empty (`<1 MB`) `.mtlarc` shards so startup archive lookup stays fast.
 - **Steam relaunch prevention:** Place `steam_appid.txt` containing `1222140` in the game directory so `SteamAPI_RestartAppIfNecessary` does not bounce the launch back into stock CrossOver Wine.
 
-### 2. Swapchain Submit-Batch Flush Fix (`src/vk_proxy/detroit_vk_proxy.cpp`)
+### 2. Swapchain Submit-Batch Flush & No-Op Pipeline Cache Save (`src/vk_proxy/detroit_vk_proxy.cpp`, `scripts/launch_detroit.sh`)
 - Added `flush_pending_submits(VK_NULL_HANDLE)` before native `vkCreateSwapchainKHR` and `vkDestroySwapchainKHR` calls so coalesced fence-less command buffers can never race with swapchain teardown/recreation.
+- Added `--opt-noop-pcache-save` (`DETROIT_OPT_NOOP_PCACHE_SAVE=1`): on KosmicKrisp (where shaders are already cached persistently in `Mesa disk_cache` + `MTL4Archive`), intercepts `vkGetPipelineCacheData` and returns a valid empty 36-byte driver pipeline cache header instead of synchronously serializing multi-GB uncompressed Mesa caches (`14.24 GB` / `28.3 s` of stalls per hour → **`0.000 ms` / `0.000 MB`**, prevents Detroit's 2 GB `CorruptedCache` reset, and saves ~1.5 GB RAM).
 
 ### 3. Experimental KosmicKrisp MetalFX Spatial Support (`src/vk_proxy/detroit_metalfx.{h,mm}`, `detroit_vk_proxy.cpp`)
 - Extended the MetalFX Spatial proxy beyond MoltenVK (`VK_EXT_metal_objects`) to also work on **KosmicKrisp** via **`VK_EXT_external_memory_metal`** (`MTLHeap` → zero-copy `MTLTexture`) + direct asynchronous `CAMetalLayer` presentation (`detroit_metalfx_create_direct_scaler`, `detroit_metalfx_present_direct_async`).
@@ -57,15 +58,16 @@ Stock CrossOver differs from Sikarugir in several ways that broke `DYLD_FALLBACK
 
 ### 2. Live Gameplay Telemetry (`3024 × 1964` Native Retina, Metal 4 + Track A)
 
-| Session | Config | Duration | Frames Presented | Median FPS (`p50`) | `p95` Frame Time | `p99` Frame Time | Driver Submits Coalesced | Peak Unified Memory (`phys_footprint`) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| Native 3K (`scale 0.85`) | `pool_scale=12`, `BLOOM=1`, `SSR=1` | 15.3 min | 39,413 | **`52.9 FPS`** (`18.9 ms`) | `28.6 ms` | `44.1 ms` | **-65.9%** (`1.43M → 489k`) | `12.76 GB` |
-| Native 3K (`scale 0.70`) | `pool_scale=16`, `--no-steam-overlay`, `BLOOM=1`, `SSR=1` | 32.9 min | 77,823 | **`58.3 FPS`** (`17.1 ms`) | **`20.9 ms`** | **`27.0 ms`** | **-71.2%** (`2.49M → 717k`) | `13.63 GB` |
-| Native 3K (`scale 0.70`) | `pool_scale=16`, `--no-steam-overlay`, `BLOOM=0`, `SSR=0` | 19.5 min | 51,484 | **`58.5 FPS`** (`17.1 ms`) | `24.6 ms` | `30.7 ms` | **-67.4%** (`1.95M → 636k`) | `12.50 GB` |
+| Session | Config | Duration | Frames Presented | Raw Avg FPS | Median FPS (`p50`) | `p95` Frame Time | `p99` Frame Time | Driver Submits Coalesced | Pipeline Cache Save | Peak Unified Memory (`phys_footprint`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Native 3K (`scale 0.85`) | `pool_scale=12`, `BLOOM=1`, `SSR=1` | 15.3 min | 39,413 | `43.3 FPS` | `52.9 FPS` (`18.9 ms`) | `28.6 ms` | `44.1 ms` | **-65.9%** (`1.43M → 489k`) | `9.15 s` (`8.56 GB`) | `12.76 GB` |
+| Native 3K (`scale 0.70`) | `pool_scale=16`, `--no-steam-overlay`, `BLOOM=1`, `SSR=1` | 32.9 min | 77,823 | `39.8 FPS` | `58.3 FPS` (`17.1 ms`) | `20.9 ms` | `27.0 ms` | **-71.2%** (`2.49M → 717k`) | `8.51 s` (`1.76 GB`) | `13.63 GB` |
+| Native 3K (`scale 0.70`, 1h) | `pool_scale=16`, `--no-steam-overlay`, `FLUSH=2500` | 70.8 min | 64,403 | `15.0 FPS`* | `58.1 FPS` (`17.2 ms`) | `24.9 ms` | `33.4 ms` | **-66.0%** (`2.33M → 794k`) | `28.26 s` (`14.24 GB`) | `15.14 GB` |
+| **Best Run: `scale 1.0` + `--opt-noop-pcache-save`** | `2048×1330` / Retina, `pool_scale=16`, `FLUSH=15000`, `BLOOM=1`, `SSR=1` | **25.4 min** | **78,921** | **`52.0 FPS`** | **`58.95 FPS`** (`16.96 ms`) | **`19.29 ms`** | **`26.36 ms`** | **-65.4%** (`2.61M → 905k`) | **`0.000 ms`** (`76,089` calls, `0 MB`) | **`12.21 GB`** (avg `9.37 GB`) |
 
 *Notes:*
-- Steady gameplay runs locked at **`58–60 FPS` (`16.5–17.2 ms`)** with VSync on the 120 Hz ProMotion display.
-- `p99.9` spikes correspond to one-time chapter transitions (loading ~1,500–2,500 chapter PSOs into Metal 4) and `Cmd+Tab` window switches.
+- In the best run (`78,921` frames, `25.4 min`), **`--opt-noop-pcache-save`** reduced `vkGetPipelineCacheData` overhead from `28.26 s` (`14.24 GB` written) to **`0.000 ms` (`0.000 MB`)**, `vkCreatePipelineCache` startup load to **`0.009 ms`**, and max single-pipeline latency from `5,178 ms` down to **`585.8 ms`**.
+- Steady gameplay runs locked at **`58–60 FPS` (`16.5–17.2 ms`)** with VSync on the 120 Hz ProMotion display. `p99.9` spikes correspond to one-time chapter transitions (loading ~1,500–4,000 chapter PSOs into Metal 4) and `Cmd+Tab` window switches (*the 70.8 min run included an extended AFK pause).
 
 ---
 
@@ -77,26 +79,27 @@ Stock CrossOver differs from Sikarugir in several ways that broke `DYLD_FALLBACK
 ```bash
 export WINEDEBUG="-all"
 export MESA_SHADER_CACHE_MAX_SIZE="8G"
-export MESA_KK_MTL4_FLUSH_EVERY=2500
+export MESA_KK_MTL4_FLUSH_EVERY=15000
 export MESA_KK_LIB_CACHE_MAX=16384
 exec bash /path/to/Detroit-MetalFX/scripts/launch_detroit.sh \
     --backend "kosmickrisp" \
     --opt-all \
     --opt-pool-scale 16 \
+    --opt-noop-pcache-save \
     --no-steam-overlay \
     --timeout 0 \
     --exec \
     --label "metal4_native_3k"
 ```
 
-**Recommended `GraphicOptions.JSON` (60 FPS locked at crisp 3K Retina):**
+**Recommended `GraphicOptions.JSON` (60 FPS locked, `RESOLUTION_SCALING: 1.0`):**
 ```json
 {
     "GRAPHIC_OPTIONS": {
         "VIDEO_OPTIONS": {
-            "FULLSCREEN_RESOLUTION_WIDTH": 3024,
-            "FULLSCREEN_RESOLUTION_HEIGHT": 1964,
-            "RESOLUTION_SCALING": 0.7,
+            "FULLSCREEN_RESOLUTION_WIDTH": 2048,
+            "FULLSCREEN_RESOLUTION_HEIGHT": 1330,
+            "RESOLUTION_SCALING": 1.0,
             "FRAME_RATE_LIMIT": 1,
             "VSYNC": true,
             "HDR": false,
@@ -120,7 +123,8 @@ exec bash /path/to/Detroit-MetalFX/scripts/launch_detroit.sh \
 ```
 
 ### 2. Other Practical Stability Tips
+- **Keep `RESOLUTION_SCALING: 1.0`** and lower the fullscreen resolution to a native even display mode (e.g. `2048×1330` or `2294×1490` on 14" MacBook Pro) if extra GPU headroom is needed.
 - **Do not change Resolution / Resolution Scaling mid-chapter** — live render-target + swapchain teardown under Wine + KosmicKrisp frequently triggers a native SEH crash. Edit `GraphicOptions.JSON` or change video settings from the Main Menu only.
 - **Always pass `--no-steam-overlay`** (`DISABLE_VK_LAYER_VALVE_steam_overlay_1=1`, `DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1`) — eliminates a major source of Vulkan crashes and stalls.
 - **Watch out for stale per-app `RetinaMode="n"` keys** in `user.reg` (`HKCU\Software\Wine\AppDefaults\DetroitBecomeHuman.exe\Mac Driver`) if you switch between MetalFX and native Retina mode.
-- **Set `MESA_KK_MTL4_FLUSH_EVERY=2500`** (not `50000`) so newly played chapters actually flush their compiled Metal 4 PSOs into `.mtlarc` archives on disk.
+- **Set `MESA_KK_MTL4_FLUSH_EVERY=15000`** so Metal 4 doesn't stall mid-chapter with 3-second archive write locks every 2,500 PSOs.
